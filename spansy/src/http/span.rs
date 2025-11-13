@@ -1,12 +1,13 @@
 use std::ops::Range;
 
 use bytes::Bytes;
+use rangeset::RangeSet;
 
 use crate::{
     helpers::get_span_range,
     http::{
-        Body, BodyContent, Code, Header, HeaderName, HeaderValue, Method, Reason, Request,
-        RequestLine, Response, Status, Target,
+        Body, BodyContent, Boundary, Code, Header, HeaderName, HeaderValue, Method, Reason,
+        Request, RequestLine, Response, Status, Target,
     },
     json, ParseError, Span,
 };
@@ -65,7 +66,7 @@ pub(crate) fn parse_request_from_bytes(src: &Bytes, offset: usize) -> Result<Req
         .expect("method is present");
 
     let mut request = Request {
-        span: Span::new_bytes(src.clone(), offset..head_end),
+        span: Span::new_bytes(src.clone(), (offset..head_end).into()),
         request: RequestLine {
             span: Span::new_str(src.clone(), request_line_range),
             method: Method(Span::new_str(src.clone(), get_span_range(src, method))),
@@ -95,8 +96,8 @@ pub(crate) fn parse_request_from_bytes(src: &Bytes, offset: usize) -> Result<Req
             .map(|header| header.value.as_bytes())
             .unwrap_or_default();
 
-        request.body = Some(parse_body(src, range.clone(), content_type)?);
-        request.span = Span::new_bytes(src.clone(), offset..range.end);
+        request.body = Some(parse_body(src, range.clone().into(), content_type)?);
+        request.span = Span::new_bytes(src.clone(), (offset..range.end).into());
     }
 
     Ok(request)
@@ -156,7 +157,7 @@ pub(crate) fn parse_response_from_bytes(
         .expect("code is present");
 
     let mut response = Response {
-        span: Span::new_bytes(src.clone(), offset..head_end),
+        span: Span::new_bytes(src.clone(), (offset..head_end).into()),
         status: Status {
             span: Span::new_str(src.clone(), status_line_range),
             code: Code(Span::new_str(src.clone(), get_span_range(src, code))),
@@ -164,18 +165,18 @@ pub(crate) fn parse_response_from_bytes(
         },
         headers,
         body: None,
+        boundaries: None,
     };
 
-    let body_len = response_body_len(&response)?;
+    let (body_ranges, structure_ranges, trailer_ranges) =
+        response_body_ranges(&response, src, head_end)?;
 
-    if body_len > 0 {
-        let range = head_end..head_end + body_len;
-
-        if range.end > src.len() {
+    if !body_ranges.is_empty() {
+        if body_ranges.end().unwrap() > src.len() {
             return Err(ParseError(format!(
                 "body range {}..{} exceeds source {}",
-                range.start,
-                range.end,
+                body_ranges.min().unwrap(),
+                body_ranges.end().unwrap(),
                 src.len()
             )));
         }
@@ -186,8 +187,35 @@ pub(crate) fn parse_response_from_bytes(
             .map(|header| header.value.as_bytes())
             .unwrap_or_default();
 
-        response.body = Some(parse_body(src, range.clone(), content_type)?);
-        response.span = Span::new_bytes(src.clone(), offset..range.end);
+        response.body = Some(parse_body(src, body_ranges.clone(), content_type)?);
+        response.span =
+            Span::new_bytes_set(src.clone(), (offset..body_ranges.end().unwrap()).into());
+    }
+    if let Some(structure_ranges) = structure_ranges {
+        response.boundaries = Some(
+            structure_ranges
+                .iter_ranges()
+                .map(|range| Boundary(Span::new_str(src.clone(), range.clone().into())))
+                .collect(),
+        );
+        response.span = Span::new_bytes_set(
+            src.clone(),
+            (offset..structure_ranges.end().unwrap() + 2).into(),
+        );
+
+        if let Some(trailer_ranges) = trailer_ranges {
+            if !trailer_ranges.is_empty() {
+                response.span = Span::new_bytes_set(
+                    src.clone(),
+                    (offset..trailer_ranges.end().unwrap() + 2).into(),
+                );
+            } else {
+                response.span = Span::new_bytes(
+                    src.clone(),
+                    (offset..structure_ranges.end().unwrap() + 2).into(),
+                );
+            }
+        }
     }
 
     Ok(response)
@@ -207,9 +235,9 @@ fn from_header(src: &Bytes, header: &httparse::Header) -> Header {
     let header_range = name_range.start..value_range.end + crlf_idx + 2;
 
     Header {
-        span: Span::new_bytes(src.clone(), header_range),
+        span: Span::new_bytes(src.clone(), header_range.into()),
         name: HeaderName(Span::new_str(src.clone(), name_range)),
-        value: HeaderValue(Span::new_bytes(src.clone(), value_range)),
+        value: HeaderValue(Span::new_bytes(src.clone(), value_range.into())),
     }
 }
 
@@ -240,8 +268,20 @@ fn request_body_len(request: &Request) -> Result<usize, ParseError> {
     }
 }
 
-/// Calculates the length of the response body according to RFC 9112, section 6.
-fn response_body_len(response: &Response) -> Result<usize, ParseError> {
+/// Calculates the range(s) of the response body according to RFC 9112, section 6.
+/// Returns a tuple of the body content ranges, the body structure ranges (e.g. chunk boundaries), and the trailer ranges.
+fn response_body_ranges(
+    response: &Response,
+    src: &Bytes,
+    head_end: usize,
+) -> Result<
+    (
+        RangeSet<usize>,
+        Option<RangeSet<usize>>,
+        Option<RangeSet<usize>>,
+    ),
+    ParseError,
+> {
     // Any response to a HEAD request and any response with a 1xx (Informational), 204 (No Content), or 304 (Not Modified)
     // status code is always terminated by the first empty line after the header fields, regardless of the header fields
     // present in the message, and thus cannot contain a message body or trailer section.
@@ -252,24 +292,28 @@ fn response_body_len(response: &Response) -> Result<usize, ParseError> {
         .parse::<usize>()
         .expect("code is valid utf-8")
     {
-        100..=199 | 204 | 304 => return Ok(0),
+        100..=199 | 204 | 304 => return Ok((RangeSet::new(&[]), None, None)),
         _ => {}
     }
 
-    if response
-        .headers_with_name("Transfer-Encoding")
-        .next()
-        .is_some()
-    {
-        Err(ParseError(
-            "Transfer-Encoding not supported yet".to_string(),
-        ))
+    if let Some(h) = response.headers_with_name("Transfer-Encoding").next() {
+        match h.value.0.as_bytes().to_ascii_lowercase().as_slice() {
+            b"chunked" => Ok(chunked_body_ranges(src, head_end)?),
+            _ => {
+                return Err(ParseError(format!(
+                    "Transfer-Encoding not supported: {}",
+                    std::str::from_utf8(h.value.0.as_bytes())?
+                )))
+            }
+        }
     } else if let Some(h) = response.headers_with_name("Content-Length").next() {
         // If a valid Content-Length header field is present without Transfer-Encoding, its decimal value
         // defines the expected message body length in octets.
-        std::str::from_utf8(h.value.0.as_bytes())?
+        let len = std::str::from_utf8(h.value.0.as_bytes())?
             .parse::<usize>()
-            .map_err(|err| ParseError(format!("failed to parse Content-Length value: {err}")))
+            .map_err(|err| ParseError(format!("failed to parse Content-Length value: {err}")))?;
+
+        Ok((RangeSet::new(&[head_end..head_end + len]), None, None))
     } else {
         // If this is a response message and none of the above are true, then there is no way to
         // determine the length of the message body except by reading it until the connection is closed.
@@ -281,6 +325,70 @@ fn response_body_len(response: &Response) -> Result<usize, ParseError> {
     }
 }
 
+fn chunked_body_ranges(
+    src: &Bytes,
+    head_end: usize,
+) -> Result<
+    (
+        RangeSet<usize>,
+        Option<RangeSet<usize>>,
+        Option<RangeSet<usize>>,
+    ),
+    ParseError,
+> {
+    let mut content_ranges: Vec<Range<usize>> = Vec::new();
+    let mut structure_ranges: Vec<Range<usize>> = Vec::new();
+    let mut trailer_ranges: Vec<Range<usize>> = Vec::new();
+    let mut pos = head_end;
+
+    // At the beginning of each chunk, a string of hex digits indicate the size of the chunk-data
+    // in octets, followed by \r\n and then the chunk itself, followed by another \r\n.
+    loop {
+        // Read the hex digits until we encounter a CRLF
+        let hex_digits = src[pos..]
+            .iter()
+            .enumerate()
+            .take_while(|(i, b)| {
+                let next = src.get(pos + i + 1);
+                !(**b == b'\r' && next == Some(&b'\n'))
+            })
+            .map(|(_, &b)| b)
+            .collect::<Vec<u8>>();
+
+        let chunk_size = usize::from_str_radix(std::str::from_utf8(&hex_digits)?, 16)
+            .map_err(|err| ParseError(format!("failed to parse chunk size: {err}")))?;
+
+        // The range of the chunk boundary is the length of the hex digits + CRLF.
+        structure_ranges.push(pos..pos + hex_digits.len() + 2);
+        pos += hex_digits.len() + 2;
+
+        // The terminating chunk is a zero-length chunk.
+        if chunk_size == 0 {
+            // Parse trailing headers
+            if src[pos..].windows(2).next() != Some(b"\r\n") {
+                let trailer_end = src[pos..]
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .ok_or_else(|| ParseError("missing trailer end".to_string()))?
+                    + pos;
+                trailer_ranges.push(pos..trailer_end);
+            }
+
+            break;
+        }
+
+        // Skip past the chunk header (hex digits + CRLF) and the chunk data (+ CRLF)
+        content_ranges.push(pos..pos + chunk_size);
+        pos += chunk_size + 2;
+    }
+
+    Ok((
+        RangeSet::new(&content_ranges),
+        Some(RangeSet::new(&structure_ranges)),
+        Some(RangeSet::new(&trailer_ranges)),
+    ))
+}
+
 /// Parses a request or response message body.
 ///
 /// # Arguments
@@ -288,11 +396,15 @@ fn response_body_len(response: &Response) -> Result<usize, ParseError> {
 /// * `src` - The source bytes.
 /// * `range` - The range of the message body in the source bytes.
 /// * `content_type` - The value of the Content-Type header.
-fn parse_body(src: &Bytes, range: Range<usize>, content_type: &[u8]) -> Result<Body, ParseError> {
-    let span = Span::new_bytes(src.clone(), range.clone());
+fn parse_body(
+    src: &Bytes,
+    range: RangeSet<usize>,
+    content_type: &[u8],
+) -> Result<Body, ParseError> {
+    let span = Span::new_bytes_set(src.clone(), range.clone());
     let content = if content_type.get(..16) == Some(b"application/json".as_slice()) {
         let mut value = json::parse(span.data.clone())?;
-        value.offset(range.start);
+        value.offset(range.min().unwrap());
 
         BodyContent::Json(value)
     } else {
@@ -334,6 +446,18 @@ mod tests {
                         <h1>Hello, World!</h1>\n\
                         </body>\n\
                         </html>";
+
+    const TEST_CHUNKED_RESPONSE: &[u8] = b"\
+                        HTTP/1.1 200 OK\r\n\
+                        Date: Mon, 27 Jul 2009 12:28:53 GMT\r\n\
+                        Server: Apache/2.2.14 (Win32)\r\n\
+                        Last-Modified: Wed, 22 Jul 2009 19:15:56 GMT\r\n\
+                        Transfer-Encoding: chunked\r\n\
+                        Connection: Closed\r\n\r\n\
+                        D\r\n\
+                        Hello, World!\r\n\
+                        0\r\n\
+                        \r\n";
 
     const TEST_REQUEST2: &[u8] = b"\
                         GET /info.html HTTP/1.1\r\n\
@@ -427,7 +551,7 @@ mod tests {
         let request = Bytes::copy_from_slice(&request);
         let req = parse_request_from_bytes(&request, TEST_REQUEST2.len()).unwrap();
 
-        assert_eq!(req.span(), TEST_REQUEST);
+        assert_eq!(req.span().as_bytes(), TEST_REQUEST);
         assert_eq!(req.request.method.as_str(), "GET");
         assert_eq!(
             req.headers_with_name("Host").next().unwrap().value.span(),
@@ -495,5 +619,16 @@ mod tests {
         };
 
         assert_eq!(value.span(), "{\"foo\": \"bar\"}");
+    }
+
+    #[test]
+    fn test_parse_chunked_response() {
+        let res = parse_response(TEST_CHUNKED_RESPONSE).unwrap();
+
+        let BodyContent::Unknown(span) = res.body.unwrap().content else {
+            panic!("body is not unknown");
+        };
+
+        assert_eq!(span.as_bytes(), b"Hello, World!");
     }
 }
